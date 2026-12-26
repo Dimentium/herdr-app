@@ -505,6 +505,23 @@ Toggle a mod as the overlay its mod.json describes; calling again closes it.
 |---|---|
 | `name` | yes |
 
+## `overlay.open`
+
+Open a mod (with its props) or a layout as an overlay and return its id: openOverlay for scripts. With tab it covers that tab only, one per tab; closeKeys lets the keys of tab.close and pane.close close it.
+
+| Argument | Required |
+|---|---|
+| `tab` | no |
+| `mod` | no |
+| `props` | no |
+| `layout` | no |
+| `kind` | no |
+| `modal` | no |
+| `frame` | no |
+| `width` | no |
+| `height` | no |
+| `closeKeys` | no |
+
 ## `overlay.close`
 
 Close an overlay (default: the top dialog or popup).

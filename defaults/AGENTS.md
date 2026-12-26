@@ -887,7 +887,7 @@ The main ones:
   (personal tree edits; on shipped layouts only click/look fields change),
   `layout.reset {name?}` (reset a shipped layout and its clicks),
   `layout.clone {name, as?}` (duplicate, then switch; default `<name>-copy`).
-- App: `mod.clone {name, as?}` (duplicate; default `<name>-copy`), `mod.open {name}` (again: closes it), `overlay.close {id?}`, `app.help` (again: closes it), `app.palette` (again: closes it), `app.settings {section?}`
+- App: `mod.clone {name, as?}` (duplicate; default `<name>-copy`), `mod.open {name}` (again: closes it), `overlay.open {tab?, mod | layout, props?, kind?, modal?, frame?, width?, height?, closeKeys?}` (returns `{overlay}`, its id; `openOverlay` for scripts), `overlay.close {id?}`, `app.help` (again: closes it), `app.palette` (again: closes it), `app.settings {section?}`
   (sections: `look`, `machines`, `alerts`, `updates`, `privacy`, and `keyboard` on macOS; Machines lists, updates, renames and removes ssh machines; settings edit the same files you do).
   `app.check_updates` (check on demand, including when automatic checks are off), `app.download_update` (stage a release reported by `updates().app.available`), `app.update_core` (a newer herdr-core of this generation, terminals kept;
   never one a package manager owns), `app.welcome`, `app.whats_new`, `app.feedback {message?, from?}` (from `"person"` or `"agent"`; opens a review window, where the person can paste up to 3 screenshots; never sends until the person clicks Send), `app.reset`,
@@ -1450,6 +1450,14 @@ All of it is in `herdr.d.ts`. In short:
   drops Herdr's border, corners and shadow so the mod draws its own.
   `notify({ title, body, level, icon, timeout })` posts a notification, drawn
   by the layout-chosen mod (default: `toast`).
+- Over one tab: `openOverlay({ tab: id, ... })` (a mod or a `layout`, so a
+  terminal too) covers that tab only. It shows and has the keyboard while
+  the tab is on screen; other tabs, spaces and the sidebar stay usable. Its
+  `width`/`height` up to 1 are shares of the tab (default 0.95). One per tab:
+  check `spaces()[i].tabs[j].overlay` first. Esc goes to its content. The
+  keys of `tab.close` and `pane.close` do nothing over it unless
+  `closeKeys: true`, so give it a way to close. Opening it doesn't show the
+  tab. A script uses `overlay.open` with the same fields.
 - Windows (`kind: "window"`): stay open until closed, over the layout and
   under dialogs; a press the mod doesn't stop drags it (stop it on your
   controls, like a title bar's buttons), it stays where dropped, and the one

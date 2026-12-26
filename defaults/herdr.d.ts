@@ -96,7 +96,7 @@ export function playSound(sound: string): null;
  *   Shipped layouts/mods are replaced at start; edits move to <name>-edited.
  *   Herdr (main) inherits settings; Herdr 98 and Terminals bring their own look. Clone to change shipped looks beyond theme picks.
  *   layout.reset {name?} resets a shipped layout and its clicks.
- * App: mod.open {name}, overlay.close {id?}, app.help, app.reset, app.theme {name}, app.zoom_in|zoom_out|zoom_reset.
+ * App: mod.open {name}, overlay.open {tab?, mod | layout, props?, ...}, overlay.close {id?}, app.help, app.reset, app.theme {name}, app.zoom_in|zoom_out|zoom_reset.
  * Mods: "<mod>.<command>" delivers <command> to that mod's nextCommand().
  */
 export function run(name: string, args?: Record<string, unknown>): null;
@@ -129,6 +129,8 @@ export interface TabInfo {
   changed_at: number | null;
   /** Since when an agent in it has been working, or null. */
   working_since: number | null;
+  /** The id of the overlay over it (openOverlay {tab}), or null. */
+  overlay: string | null;
 }
 
 export interface SpaceInfo {
@@ -450,6 +452,14 @@ export interface OverlaySpec {
    *  `props().overlay`. Esc goes to its terminals (agents use it), so give it a way to close.
    *  Closes itself when its terminal ends. */
   layout?: unknown;
+  /** The id of a tab: the overlay belongs to it, centered over its panes, which keep their size.
+   *  It shows and has the keyboard only while that tab is on screen; opening it doesn't show the
+   *  tab. One per tab: a second is refused (see TabInfo.overlay). Esc goes to its content.
+   *  The keys of tab.close and pane.close do nothing over it unless `closeKeys`, so give it a way
+   *  to close. It closes with its tab. width/height up to 1 are shares of the tab (default 0.95). `kind`, `modal`, `at` and `key` don't apply. */
+  tab?: string;
+  /** With `tab`: the keys of tab.close and pane.close close the overlay (default: they do nothing). */
+  closeKeys?: boolean;
   /** dialog: centered, dims the window. popup: at `at` (default: the pointer).
    *  window: stays open until closed (no dimming, a click beside it doesn't close it, Esc goes to
    *  the mod); dragged by any press the mod doesn't stop (`cx.stop_propagation()` on its controls'

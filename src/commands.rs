@@ -89,6 +89,7 @@ pub const COMMANDS: &[Command] = &[
     cmd("layout.select", &[req("stack"), req("child")], "Show one child of a stack."),
     cmd("layout.reset", &[opt("name")], "Reset a shipped layout and its clicks (the old file is kept aside)."),
     cmd("mod.open", &[req("name")], "Toggle a mod as the overlay its mod.json describes; calling again closes it."),
+    cmd("overlay.open", &[opt("tab"), opt("mod"), opt("props"), opt("layout"), opt("kind"), opt("modal"), opt("frame"), opt("width"), opt("height"), opt("closeKeys")], "Open a mod (with its props) or a layout as an overlay and return its id: openOverlay for scripts. With tab it covers that tab only, one per tab; closeKeys lets the keys of tab.close and pane.close close it."),
     cmd("overlay.close", &[opt("id")], "Close an overlay (default: the top dialog or popup)."),
     // The app.
     cmd("app.help", &[], "Toggle the keys dialog."),

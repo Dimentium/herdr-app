@@ -10,6 +10,7 @@ mod floats;
 mod movable;
 mod pane_drag;
 mod pane_size;
+mod tab_overlays;
 mod titlebar;
 
 use crate::layout::{Axis, Background as Paint, Content, Divider, Fit, HeaderContent, Kind, Line, Node, PaneFrame, Size as Span};
@@ -398,9 +399,13 @@ impl OverlayKind {
 struct Overlay {
     id: String,
     kind: OverlayKind,
+    /// The tab it belongs to (`tab_overlays.rs`); None: the window.
+    tab: Option<String>,
+    /// `closeKeys`: over a tab, the keys of tab.close and pane.close close it.
+    close_keys: bool,
     slot: String,
     at: Point<Pixels>,
-    /// As designed; drawn at the current zoom. Up to 1: a share of the window.
+    /// As designed; drawn at the current zoom. Up to 1: a share of the window (or its tab).
     size: Size<f32>,
     expires: Option<Instant>,
     focus: FocusHandle,
@@ -551,6 +556,8 @@ pub struct AppWindow {
     window_terminal: Option<String>,
     /// Whether the last sync showed the tab, to hand it the keyboard back when a stack shows it again.
     tab_shown: bool,
+    /// The overlay of the tab on screen, as of the last sync.
+    synced_tab_overlay: Option<String>,
     pane_history: Vec<String>,
     window_active: bool,
     /// The system's appearance; a layout with a light and a dark theme follows it.
@@ -670,6 +677,7 @@ impl AppWindow {
             synced_model_pane: None,
             window_terminal: None,
             tab_shown: true,
+            synced_tab_overlay: None,
             pane_history: Vec::new(),
             window_active: true,
             system_dark: is_dark(window.appearance()),
@@ -1730,6 +1738,7 @@ impl AppWindow {
 
     /// Creates what's visible, drops what isn't, publishes state, saves, focuses.
     fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.drop_orphan_tab_overlays(window, cx);
         self.enroll_link_handlers();
         if self.option_projection_dirty {
             let look = self.shown_chrome().look.clone();
@@ -1863,7 +1872,7 @@ impl AppWindow {
         }
         self.synced_model_pane = model_pane;
         self.focused_pane = focused.clone();
-        let no_dialog = !self.overlays.iter().any(|o| o.kind.modal_keys());
+        let no_dialog = self.key_overlay().is_none();
         // The tab shown again (`layout.select` back from another stack child): its
         // focused pane gets the keyboard, which went to the window while it was hidden.
         let tab_shown = self.shows_tab();
@@ -1892,6 +1901,7 @@ impl AppWindow {
         } else if revealed {
             self.refocus_pane(window, cx);
         }
+        self.sync_tab_overlay(window, cx);
         if self.window_active {
             let visible = self.visible_addresses();
             self.model.mark_seen(&visible);
@@ -1945,12 +1955,13 @@ impl AppWindow {
     /// reload), it goes to the top dialog, else the shown agent or focused pane,
     /// else the window, where the app's keys work.
     fn restore_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let dialog = self.overlays.iter().rev().find(|o| o.kind.modal_keys()).map(|o| o.focus.clone());
+        let overlay = self.key_overlay();
         // A dialog whose mod already focused something inside it (its input) keeps that:
         // handing the keyboard to the frame would leave typing with nowhere to go.
-        if dialog.as_ref().is_some_and(|d| d.contains_focused(window, cx)) {
+        if overlay.is_some_and(|o| o.focus.contains_focused(window, cx)) {
             return;
         }
+        let dialog = overlay.map(|o| self.overlay_focus(o));
         // An explicit handoff ends the mod block's turn with the keyboard.
         if dialog.is_none() && window.focus_was_yielded() {
             self.focused_block = None;
@@ -2042,9 +2053,12 @@ impl AppWindow {
     /// Gives the focused pane the keyboard, unless something other than the
     /// window holds it: a dialog, a mod block, an input.
     fn refocus_pane(&self, window: &mut Window, cx: &mut App) {
-        let dialog = self.overlays.iter().any(|o| o.kind.modal_keys());
+        let dialog = self.key_overlay();
         let window_holds_keys = window.focused(cx).is_none() || self.focus.is_focused(window);
-        if dialog || self.focused_block.is_some() || !window_holds_keys {
+        if let Some(o) = dialog.filter(|o| o.tab.is_some() && window_holds_keys) {
+            return self.overlay_focus(o).focus(window, cx);
+        }
+        if dialog.is_some() || self.focused_block.is_some() || !window_holds_keys {
             return;
         }
         if let Some(f) = self.focused_pane.as_ref().and_then(|p| self.pane_focus(p, cx)) {
@@ -2152,7 +2166,7 @@ impl AppWindow {
                 // The branch of the terminal the space shows first.
                 let first = p.active_tab().and_then(|c| c.focused_pane()).and_then(|pane| m.address_of(&pane));
                 let branch = first.and_then(|a| m.folder_info.get(&a)).and_then(|f| f.branch.clone());
-                model::space_json(m, p, i, branch.as_deref(), &home)
+                self.mark_tab_overlays(model::space_json(m, p, i, branch.as_deref(), &home))
             })
             .collect();
         // A window's terminal with the keyboard first, then a layout terminal block.
@@ -3226,9 +3240,12 @@ impl AppWindow {
             "pane.close" => Self::arg(&args, "pane").is_none(),
             _ => false,
         };
-        if implicit_close && self.overlays.iter().any(|o| o.kind.modal_keys())
+        if implicit_close && let Some(o) = self.key_overlay()
         {
-            self.run("overlay.close", json!({}), window, cx);
+            // Over a tab, only one that asked for the close keys; they never reach the tab under it.
+            if o.tab.is_none() || o.close_keys {
+                self.run("overlay.close", json!({}), window, cx);
+            }
         } else {
             self.run(name, args, window, cx);
         }
@@ -3563,7 +3580,7 @@ impl AppWindow {
                     self.focused_block = None;
                     self.focused_pane = Some(id.clone());
                     self.synced_model_pane = self.model.focused_pane();
-                    if !self.overlays.iter().any(|o| o.kind.modal_keys()) && let Some(f) = self.pane_focus(&id, cx) {
+                    if self.key_overlay().is_none() && let Some(f) = self.pane_focus(&id, cx) {
                         f.focus(window, cx);
                     }
                     self.publish(cx);
@@ -3937,8 +3954,16 @@ impl AppWindow {
                     self.open_overlay(id, spec, window, cx);
                 }
             }
+            "overlay.open" => {
+                if let Some(why) = self.overlay_refusal(a) {
+                    return self.fail(why);
+                }
+                let id = mods::new_overlay_id();
+                self.open_overlay(id.clone(), a.clone(), window, cx);
+                return self.answer(Ok(json!({ "overlay": id })));
+            }
             "overlay.close" => {
-                let id = Self::owned(a, "id").or_else(|| self.overlays.iter().rev().find(|o| o.kind.modal_keys()).map(|o| o.id.clone()));
+                let id = Self::owned(a, "id").or_else(|| self.key_overlay().map(|o| o.id.clone()));
                 if let Some(id) = id {
                     self.close_overlay(&id, window, cx);
                 }
@@ -4117,7 +4142,7 @@ impl AppWindow {
         }
         self.focused_block = Some(id.to_owned());
         self.sync(window, cx);
-        if !self.overlays.iter().any(|o| o.kind.modal_keys()) {
+        if self.key_overlay().is_none() {
             self.focus.focus(window, cx);
             self.hand_keyboard();
         }
@@ -4250,7 +4275,12 @@ impl AppWindow {
     }
 
     fn open_overlay(&mut self, id: String, spec: Value, window: &mut Window, cx: &mut Context<Self>) {
+        let tab = Self::owned(&spec, "tab");
+        if let Some(why) = tab.as_deref().and_then(|t| self.tab_overlay_refusal(t)) {
+            return self.command_error("openOverlay", &why, window, cx);
+        }
         let kind = match spec.get("kind").and_then(Value::as_str) {
+            _ if tab.is_some() => OverlayKind::Dialog,
             Some("popup") => OverlayKind::Popup,
             Some("toast") => OverlayKind::Toast,
             Some("window") => OverlayKind::Window,
@@ -4288,6 +4318,7 @@ impl AppWindow {
             props["fitHeight"] = json!(fit_toast);
         }
         let size = match kind {
+            _ if tab.is_some() => size(num("width", 0.95), num("height", 0.95)),
             OverlayKind::Toast => size(340.0, if fit_toast { 0.85 } else { num("height", 72.0) }),
             // No size: as big as its content (0 = unset).
             OverlayKind::Window => size(num("width", 0.0), num("height", 0.0)),
@@ -4299,7 +4330,7 @@ impl AppWindow {
             _ => self.pointer,
         };
         let top = (spec.get("at").and_then(Value::as_str) == Some("top")).then(|| num("offset", 0.0));
-        let fit = fit_toast || (layout.is_none() && (kind == OverlayKind::Popup || (matches!(kind, OverlayKind::Dialog | OverlayKind::Window) && spec.get("height").is_none())));
+        let fit = fit_toast || (layout.is_none() && tab.is_none() && (kind == OverlayKind::Popup || (matches!(kind, OverlayKind::Dialog | OverlayKind::Window) && spec.get("height").is_none())));
         if kind == OverlayKind::Window && place.is_none() && spec.get("at").is_some_and(|v| v.get("x").is_some()) {
             place = Some(at);
         }
@@ -4310,9 +4341,11 @@ impl AppWindow {
         let slot = format!("overlay:{id}");
         // The frame takes the keyboard first, so a mod that focuses itself while loading wins.
         let focus = cx.focus_handle();
-        if kind.modal_keys() {
+        // One over a tab gets it in `sync`, once its tab is on screen.
+        if kind.modal_keys() && tab.is_none() {
             focus.focus(window, cx);
         }
+        let over_tab = tab.is_some();
         if layout.is_none() {
             let copy = self.load(Instance { name, props }, window, cx);
             // Popups (menus) are as tall as what's in them; `height` is the most.
@@ -4328,6 +4361,8 @@ impl AppWindow {
         self.overlays.push(Overlay {
             id,
             kind,
+            tab,
+            close_keys: spec.get("closeKeys").and_then(Value::as_bool).unwrap_or(false),
             slot,
             at,
             size,
@@ -4352,7 +4387,9 @@ impl AppWindow {
         if kind == OverlayKind::Toast {
             self.toast_scroll.set_offset(Point::default());
         }
-        if has_layout {
+        if over_tab {
+            self.sync(window, cx);
+        } else if has_layout {
             self.sync(window, cx);
             if kind.modal_keys()
                 && let Some(t) = first_term.and_then(|b| self.terms.get(&b))
@@ -4408,7 +4445,7 @@ impl AppWindow {
             }
             self.bounds.borrow_mut().remove(&o.slot);
             self.remove_copy(&o.slot, window, cx);
-            if o.layout.is_some() {
+            if o.layout.is_some() || o.tab.is_some() {
                 self.sync(window, cx);
             } else {
                 self.publish_shown_copies();
@@ -4417,7 +4454,7 @@ impl AppWindow {
             // else the pane, else the window (where the app's keys work). A
             // window in the background had none to give back (one that had it:
             // `restore_focus` runs on its own when its focus goes).
-            if o.kind.modal_keys() {
+            if o.kind.modal_keys() && o.tab.is_none() {
                 self.restore_focus(window, cx);
             }
             cx.notify();
@@ -4543,7 +4580,7 @@ impl AppWindow {
                     .iter()
                     .map(|c| {
                         let terms: Vec<Value> = c.root.terminals().iter().filter_map(|n| Some(terminal(&n.id, n.terminal()?))).collect();
-                        json!({ "id": c.id, "name": Model::tab_name(p, c), "active": Some(&c.id) == active.as_ref(), "settled": c.settled.is_some(), "terminals": terms })
+                        json!({ "id": c.id, "name": Model::tab_name(p, c), "active": Some(&c.id) == active.as_ref(), "settled": c.settled.is_some(), "overlay": self.tab_overlay(&c.id).map(|o| &o.id), "terminals": terms })
                     })
                     .collect();
                 json!({ "id": p.id, "name": m.space_name(p, &home()), "folder": p.folder, "machine": p.machine, "active": m.active.as_deref() == Some(&p.id), "tabs": tabs })
@@ -4735,7 +4772,7 @@ impl AppWindow {
         // A failure in the fresh VM gets reported, not retried forever.
         self.restarting_mods = true;
         // The frame takes the keyboard first, as when it opened.
-        if let Some(focus) = self.overlays.iter().rev().find(|o| o.kind.modal_keys()).map(|o| o.focus.clone()) {
+        if let Some(focus) = self.key_overlay().map(|o| o.focus.clone()) {
             focus.focus(window, cx);
         }
         for (slot, inst, fit) in reopen {
@@ -5143,7 +5180,11 @@ impl AppWindow {
                             (Some(pane), Some(style)) if std::ptr::eq(pane, style) => scope.for_tab(n, &tab.root, style),
                             _ => scope,
                         };
-                        self.render_node(tab.shown(), focused, frame, tab_scope, rendered_dividers, cx)
+                        let shown = self.render_node(tab.shown(), focused, frame, tab_scope, rendered_dividers, cx);
+                        match self.render_tab_overlay(&tab.id, rendered_dividers, cx) {
+                            Some(over) => div().relative().size_full().flex().child(shown).child(over).into_any_element(),
+                            None => shown,
+                        }
                     }
                     None if self.documents.get("").is_some_and(|s| s.layout() == "loading") => div().size_full().into_any_element(),
                     None => {
@@ -5412,7 +5453,7 @@ impl AppWindow {
         let mut toasts = Vec::new();
         let inset = settings::z(16.0);
         let gap = settings::z(8.0);
-        for o in &self.overlays {
+        for o in self.overlays.iter().filter(|o| o.tab.is_none()) {
             let id = o.id.clone();
             // Up to 1: a share of the window (terminals in overlays want room, not px).
             let span = |v: f32, full: Pixels| if v <= 1.0 { full * v } else { settings::z(v) };
@@ -8185,6 +8226,104 @@ export default class TestSettings extends Settings {
                 }
             }
         }));
+    }
+
+    #[test]
+    fn an_overlay_over_a_tab_belongs_to_it() {
+        in_own_process("overlay_over_a_tab");
+    }
+
+    #[gpui::test]
+    fn overlay_over_a_tab(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        if !running_alone("overlay_over_a_tab") {
+            return;
+        }
+        let (view, cx) = open_window(cx, "unused", "", json!({
+            "id": "root", "type": "row", "children": [
+                { "id": "side", "type": "block", "size": { "px": 100 }, "content": { "mod": "unused" } },
+                { "id": "main", "type": "block", "content": { "tab": "active" } }
+            ]
+        }));
+        // Which of these has the keyboard: a pane's terminal or the overlay's.
+        let keyboard = |cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| view.read(cx).terms.iter().filter(|(_, t)| t.focus.is_focused(window)).map(|(_, t)| t.address.clone()).collect::<Vec<_>>())
+        };
+        let run = |name: &str, args: serde_json::Value, cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| view.update(cx, |this, cx| this.run_key(name, args, window, cx)));
+        };
+        let open = |id: &str, tab: &str, cx: &mut gpui::VisualTestContext| {
+            let spec = json!({ "tab": tab, "layout": { "id": "tool", "type": "block", "content": { "terminal": "t9" } } });
+            cx.update(|window, cx| view.update(cx, |this, cx| this.open_overlay(id.into(), spec, window, cx)));
+            cx.run_until_parked();
+        };
+        let over = |cx: &mut gpui::VisualTestContext| cx.update(|_, cx| view.read(cx).overlays.iter().filter_map(|o| o.tab.clone()).collect::<Vec<_>>());
+        cx.update(|window, cx| view.update(cx, |this, cx| {
+            this.model.add_space("sp2", "", "/tmp", crate::model::Tab::new("tb2", "", "p2", "t2"));
+            this.model.add_space("sp1", "", "/tmp", crate::model::Tab::new("tb1", "", "p1", "t1"));
+            this.sync(window, cx);
+        }));
+        assert_eq!(keyboard(cx), ["t1"]);
+
+        open("behind", "tb2", cx);
+        assert_eq!(keyboard(cx), ["t1"], "opening over a hidden tab leaves the keyboard");
+        run("space.select", json!({ "id": "sp2" }), cx);
+        assert_eq!(keyboard(cx), ["t9"], "its tab shows: it has the keyboard");
+        run("pane.focus", json!({ "pane": "p2" }), cx);
+        assert_eq!(keyboard(cx), ["t9"], "the pane under it can't take the keyboard");
+        run("space.select", json!({ "id": "sp1" }), cx);
+        assert_eq!(keyboard(cx), ["t1"], "another tab is not covered");
+
+        open("second", "tb2", cx);
+        open("nowhere", "tb0", cx);
+        assert_eq!(over(cx), ["tb2"], "one per tab, and only over a tab that exists");
+        open("front", "tb1", cx);
+        assert_eq!(over(cx), ["tb2", "tb1"]);
+        assert_eq!(keyboard(cx), ["t9"]);
+        cx.update(|_, cx| {
+            let this = view.read(cx);
+            let (tab, tool) = (this.bounds.borrow()["main"], this.terms.iter().find(|(_, t)| t.address == "t9").map(|(id, _)| id.clone()).unwrap());
+            assert!(tool.contains("tool"));
+            let width = this.bounds.borrow().iter().find(|(id, _)| id.contains("tool")).map(|(_, b)| b.size.width).unwrap();
+            assert!((width / tab.size.width - 0.95).abs() < 0.02, "a share of the tab, not of the window");
+        });
+
+        for close in ["pane.close", "tab.close"] {
+            run(close, json!({}), cx);
+            assert_eq!(over(cx), ["tb2", "tb1"], "a close key doesn't end a program");
+        }
+        run("overlay.close", json!({}), cx);
+        assert_eq!(over(cx), ["tb2"]);
+        assert_eq!(keyboard(cx), ["t1"]);
+        let script = |args: serde_json::Value, cx: &mut gpui::VisualTestContext| {
+            let reply = cx.update(|window, cx| view.update(cx, |this, cx| this.run_as("overlay.open", args, false, window, cx)));
+            cx.run_until_parked();
+            reply
+        };
+        for (args, why) in [
+            (json!({ "tab": "tb2", "mod": "unused" }), "has an overlay"),
+            (json!({ "tab": "tb0", "mod": "unused" }), "no such tab"),
+            (json!({ "tab": "tb1", "mod": "absent" }), "no mod"),
+            (json!({ "tab": "tb1" }), "mod or layout"),
+        ] {
+            let reply = script(args, cx);
+            assert!(reply["error"].as_str().is_some_and(|e| e.contains(why)), "{reply}");
+        }
+        let page = script(json!({ "tab": "tb1", "mod": "unused", "closeKeys": true }), cx);
+        assert_eq!(over(cx), ["tb2", "tb1"]);
+        assert!(keyboard(cx).is_empty(), "a mod over the tab has the keyboard");
+        let world = cx.update(|_, cx| view.read(cx).world());
+        assert_eq!(world.pointer("/spaces/1/tabs/0/overlay"), Some(&page["overlay"]));
+        run("tab.close", json!({}), cx);
+        assert_eq!(over(cx), ["tb2"], "with closeKeys a close key closes it, not the tab");
+        assert_eq!(keyboard(cx), ["t1"]);
+        cx.update(|window, cx| view.update(cx, |this, cx| {
+            assert!(this.model.tab("tb1").is_some());
+            this.model.remove_pane("p2");
+            this.sync(window, cx);
+        }));
+        assert!(over(cx).is_empty(), "it goes with its tab");
     }
 
     #[test]

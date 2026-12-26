@@ -311,7 +311,10 @@ impl AppWindow {
 
     /// Gives the keyboard back to what the layout shows (a press on a mod takes it).
     fn refocus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.overlays.iter().any(|o| o.kind.modal_keys()) {
+        if let Some(o) = self.key_overlay() {
+            if o.tab.is_some() {
+                self.overlay_focus(o).focus(window, cx);
+            }
             return;
         }
         let term = match self.agent_block() {
