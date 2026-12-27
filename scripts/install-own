@@ -3,6 +3,8 @@
 #
 #   scripts/install-own            build, pack, sign and install
 #   scripts/install-own --stage    stop before the install: the app stays in "target/own/Herdr Own.app"
+#   scripts/install-own --release N   for another Mac: notarize it and pack "dist/Herdr-Own-<version>-N-macos-arm64.zip".
+#                                  NOTARY_PROFILE names a keychain profile of notarytool
 #
 # The name differs because macOS opens the app in /Applications for "Herdr", whatever the versions are.
 # The command herdr-app stays with the official app; it talks to the window of either.
@@ -14,6 +16,12 @@ set -euo pipefail
 
 [[ $(uname -s) == Darwin ]] || { echo 'install-own: needs macOS' >&2; exit 1; }
 cd "$(dirname "$0")/.."
+stamp=none
+if [[ ${1:-} == --release ]]; then
+  : "${2:?the number of the release}" "${NOTARY_PROFILE:?a keychain profile of notarytool}"
+  [[ -z $(git status --porcelain) ]] || { echo 'install-own: a release needs a clean checkout' >&2; exit 1; }
+  stamp=
+fi
 export ZIG="${ZIG:-$HOME/.local/share/mise/installs/zig/0.16.0/zig}"
 cargo +1.95.0 build --release --locked
 
@@ -32,11 +40,25 @@ plutil -lint -s "$plist"
 
 identity=$(security find-identity -v -p codesigning | awk '/"Developer ID Application:/ {print $2; exit}')
 [[ -n $identity ]] || echo 'install-own: no Developer ID in the keychain; signing ad hoc' >&2
-codesign --force --options runtime --timestamp=none --entitlements scripts/macos-entitlements.plist \
+codesign --force --options runtime "--timestamp${stamp:+=$stamp}" --entitlements scripts/macos-entitlements.plist \
   --sign "${identity:--}" "$app"
 codesign --verify --deep --strict "$app"
 echo "Packed $app: $version, $(git log -1 --format='%h %s')"
 [[ ${1:-} != --stage ]] || exit 0
+if [[ ${1:-} == --release ]]; then
+  zip="Herdr-Own-$version-$2-macos-arm64.zip"
+  mkdir -p dist
+  rm -f "dist/$zip"
+  ditto -c -k --keepParent "$app" "dist/$zip"
+  xcrun notarytool submit "dist/$zip" --keychain-profile "$NOTARY_PROFILE" --wait
+  xcrun stapler staple "$app"
+  spctl --assess --type execute --verbose=2 "$app"
+  rm "dist/$zip"
+  ditto -c -k --keepParent "$app" "dist/$zip"
+  (cd dist && shasum -a 256 "$zip" | tee "$zip.sha256")
+  rm -rf "$app"
+  exit 0
+fi
 
 installed="$HOME/Applications/$name.app"
 mkdir -p "$HOME/Applications"
